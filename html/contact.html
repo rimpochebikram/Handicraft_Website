@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Contact Us</title>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap" rel="stylesheet">
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: 'Inter', sans-serif;
+        }
+
+        body {
+            background: linear-gradient(135deg, #f9f9f9, #e0f7fa);
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+        }
+
+        .contact-form-container {
+            background: #fff;
+            padding: 40px;
+            border-radius: 12px;
+            box-shadow: 0 15px 25px rgba(0,0,0,0.1);
+            width: 100%;
+            max-width: 500px;
+        }
+
+        h2 {
+            text-align: center;
+            margin-bottom: 30px;
+            color: #00796b;
+            font-weight: 600;
+        }
+
+        label {
+            display: block;
+            margin-bottom: 8px;
+            font-weight: 500;
+            color: #333;
+        }
+
+        input, textarea {
+            width: 100%;
+            padding: 12px 15px;
+            margin-bottom: 20px;
+            border: 1px solid #ccc;
+            border-radius: 8px;
+            transition: all 0.3s ease;
+            font-size: 16px;
+        }
+
+        input:focus, textarea:focus {
+            border-color: #00796b;
+            box-shadow: 0 0 5px rgba(0,121,107,0.3);
+            outline: none;
+        }
+
+        textarea {
+            resize: none;
+            height: 120px;
+        }
+
+        button {
+            width: 100%;
+            padding: 14px;
+            background-color: #00796b;
+            color: #fff;
+            border: none;
+            border-radius: 8px;
+            font-size: 16px;
+            cursor: pointer;
+            transition: background 0.3s ease;
+        }
+
+        button:hover {
+            background-color: #004d40;
+        }
+
+        /* Add subtle animation for input fields */
+        input, textarea {
+            transform: translateY(0);
+        }
+
+        input:focus, textarea:focus {
+            transform: translateY(-2px);
+        }
+    </style>
+</head>
+<body>
+
+<div class="contact-form-container">
+    <h2>Contact Us</h2>
+
+    <form action="contact.php" method="POST" class="contact-form">
+
+        <label>Full Name</label>
+        <input type="text" name="full_name" required placeholder="Enter your full name">
+
+        <label>Email Address</label>
+        <input type="email" name="email" required placeholder="Enter your email">
+
+        <label>Message</label>
+        <textarea name="message" required placeholder="Write your message here..."></textarea>
+
+        <button type="submit">Send Message 2</button>
+
+    </form>
+</div>
+
+</body>
+</html>
+

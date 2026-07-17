@@ -1,0 +1,693 @@
+<?php
+declare(strict_types=1);
+
+require_once __DIR__ . '/includes/app.php';
+
+/* ===========================
+   Helper
+=========================== */
+if (!function_exists('h')) {
+  function h($v): string {
+    return htmlspecialchars((string)$v, ENT_QUOTES, 'UTF-8');
+  }
+}
+
+/* ✅ One CSRF value for whole page */
+$csrf = csrf_token();
+
+/* ===========================
+   ADD MULTIPLE TO CART (POST + CSRF)
+=========================== */
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add_selected_to_cart'])) {
+
+  if (!csrf_validate($_POST['csrf'] ?? null)) {
+    http_response_code(403);
+    die("Invalid request (CSRF).");
+  }
+
+  if (!isset($_SESSION['user_id'])) {
+    $_SESSION['redirect_after_login'] = 'index.php#products';
+    header('Location: Userlogin.php?mode=login&redirect=' . urlencode($_SESSION['redirect_after_login']));
+    exit;
+  }
+
+  $selected = $_POST['selected_products'] ?? [];
+  if (!is_array($selected) || count($selected) === 0) {
+    header('Location: index.php#products');
+    exit;
+  }
+
+  $ids = [];
+  foreach ($selected as $pid) {
+    $pid = (int)$pid;
+    if ($pid > 0) $ids[] = $pid;
+  }
+  $ids = array_values(array_unique($ids));
+
+  if (count($ids) === 0) {
+    http_response_code(400);
+    die("Invalid products.");
+  }
+
+  $qtyMap = $_POST['qty'] ?? [];
+  if (!is_array($qtyMap)) $qtyMap = [];
+
+  $placeholders = implode(',', array_fill(0, count($ids), '?'));
+  $types = str_repeat('i', count($ids));
+
+  $stmtCheck = $con->prepare("SELECT id FROM products WHERE id IN ($placeholders)");
+  $stmtCheck->bind_param($types, ...$ids);
+  $stmtCheck->execute();
+  $resCheck = $stmtCheck->get_result();
+
+  $exists = [];
+  while ($r = $resCheck->fetch_assoc()) {
+    $exists[(int)$r['id']] = true;
+  }
+
+  if (!isset($_SESSION['cart']) || !is_array($_SESSION['cart'])) {
+    $_SESSION['cart'] = [];
+  }
+
+  foreach ($ids as $pid) {
+    if (!isset($exists[$pid])) continue;
+
+    $q = isset($qtyMap[$pid]) ? (int)$qtyMap[$pid] : 1;
+    if ($q < 1) $q = 1;
+    if ($q > 99) $q = 99;
+
+    $_SESSION['cart'][$pid] = (int)(($_SESSION['cart'][$pid] ?? 0) + $q);
+  }
+
+  header('Location: index.php#products');
+  exit;
+}
+
+/* ===========================
+   Schema detection
+=========================== */
+$hasCategory = column_exists($con, 'products', 'category');
+
+/* ===========================
+   Cart count badge
+=========================== */
+$cartCount = (isset($_SESSION['cart']) && is_array($_SESSION['cart'])) ? (int)array_sum($_SESSION['cart']) : 0;
+
+/* ===========================
+   Categories (for filter)
+=========================== */
+$categories = [];
+if ($hasCategory) {
+  $resCat = $con->query("SELECT DISTINCT category FROM products WHERE category <> '' ORDER BY category ASC");
+  if ($resCat) {
+    while ($r = $resCat->fetch_assoc()) $categories[] = (string)$r['category'];
+  }
+}
+
+/* ===========================
+   Best sellers
+=========================== */
+$bestSellers = [];
+
+$useOrderItems = table_exists($con, 'order_items')
+  && column_exists($con, 'order_items', 'product_id')
+  && (column_exists($con, 'order_items', 'quantity') || column_exists($con, 'order_items', 'qty'));
+
+$selectCols = "id, name, price, image" . ($hasCategory ? ", category" : "");
+
+if ($useOrderItems) {
+  $qtyCol = column_exists($con, 'order_items', 'quantity') ? 'quantity' : 'qty';
+
+  $sqlBS = "SELECT p.id, p.name, p.price, p.image" . ($hasCategory ? ", p.category" : "") . ",
+                   COALESCE(SUM(oi.$qtyCol),0) AS sold
+            FROM order_items oi
+            JOIN products p ON p.id = oi.product_id
+            GROUP BY p.id, p.name, p.price, p.image" . ($hasCategory ? ", p.category" : "") . "
+            ORDER BY sold DESC, p.id DESC
+            LIMIT 8";
+
+  $stmtB = $con->prepare($sqlBS);
+  if ($stmtB) {
+    $stmtB->execute();
+    $resB = $stmtB->get_result();
+    while ($row = $resB->fetch_assoc()) $bestSellers[] = $row;
+  }
+}
+
+/* fallback if no order_items or query failed */
+if (count($bestSellers) === 0) {
+  $stmtB2 = $con->prepare("SELECT $selectCols FROM products ORDER BY id DESC LIMIT 8");
+  $stmtB2->execute();
+  $resB2 = $stmtB2->get_result();
+  while ($row = $resB2->fetch_assoc()) $bestSellers[] = $row;
+}
+
+/* ===========================
+   All Products
+=========================== */
+$products = [];
+$stmt = $con->prepare("SELECT $selectCols FROM products ORDER BY id DESC");
+$stmt->execute();
+$result = $stmt->get_result();
+while ($row = $result->fetch_assoc()) $products[] = $row;
+
+/* ===========================
+   Card renderer
+=========================== */
+function render_product_card(array $row, bool $hasCategory, string $badgeText = 'Handmade'): void {
+  $pid = (int)$row['id'];
+  $name = (string)($row['name'] ?? '');
+  $price = (float)($row['price'] ?? 0);
+  $img = (string)($row['image'] ?? '');
+  $cat = $hasCategory ? (string)($row['category'] ?? '') : '';
+  $sold = isset($row['sold']) ? (int)$row['sold'] : null;
+  ?>
+  <article class="product"
+    data-id="<?= $pid ?>"
+    data-name="<?= h($name) ?>"
+    data-price="<?= h((string)$price) ?>"
+    data-category="<?= h($cat) ?>"
+  >
+    <span class="badge"><?= h($badgeText) ?></span>
+
+    <a class="product-media" href="product.php?id=<?= $pid ?>" aria-label="View <?= h($name) ?>">
+      <img loading="lazy"
+        src="<?= h($img) ?>"
+	alt="<?= h($name) ?>"
+	onerror="this.onerror=null;this.src='assets/no-image.png';">
+    </a>
+
+    <div class="product-body">
+      <div class="product-title"><?= h($name) ?></div>
+
+      <div class="product-meta">
+        <div class="price">Rs. <?= number_format($price, 0) ?></div>
+
+        <div class="small">
+          <?php if ($hasCategory && $cat !== ''): ?>
+            <?= h($cat) ?>
+          <?php else: ?>
+            Premium craft
+          <?php endif; ?>
+
+          <?php if ($sold !== null): ?>
+            <span class="sold"><i class="fa fa-fire"></i> <?= (int)$sold ?></span>
+          <?php endif; ?>
+        </div>
+      </div>
+
+      <div class="product-actions">
+        <button class="btn btn-primary" type="button" data-action="add" data-pid="<?= $pid ?>">
+          <i class="fa fa-cart-plus"></i> Add
+        </button>
+
+        <button class="btn btn-gold" type="button" data-action="buy" data-pid="<?= $pid ?>">
+          <i class="fa fa-bolt"></i> Buy
+        </button>
+
+        <a class="btn btn-outline" href="product.php?id=<?= $pid ?>">
+          <i class="fa fa-eye"></i> Details
+        </a>
+      </div>
+    </div>
+  </article>
+  <?php
+}
+
+$siteName = "Handicraft Store";
+$siteDesc = "Authentic handmade crafts from Nepal — curated artisan products for collectors and gifts.";
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+<title><?= h($siteName) ?> | Premium Handmade Collection</title>
+<meta name="description" content="<?= h($siteDesc) ?>">
+<meta name="theme-color" content="#0f172a">
+
+<link rel="icon" href="/rimpoche_logo.png" sizes="any">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@600;700&family=Roboto:wght@300;400;500;700&display=swap" rel="stylesheet">
+
+<style>
+/* ✅ Removed Featured section styles not needed? (kept generic styles because they are shared) */
+:root{
+  --bg:#f7f6f3; --text:#0f172a; --muted:#6b7280; --border:#e7e5e4;
+  --shadow: 0 18px 50px rgba(15,23,42,.08);
+  --dark:#111827; --gold:#d4af37; --gold2:#f0c94a; --accent:#0f172a;
+  --radius:16px; --container:1200px; --topbar-h:38px; --header-h:72px;
+}
+*{margin:0;padding:0;box-sizing:border-box}
+body{
+  font-family:"Roboto",system-ui,-apple-system,Segoe UI,Arial,sans-serif;
+  background:
+    radial-gradient(900px 450px at 20% 5%, rgba(212,175,55,.13), transparent 60%),
+    radial-gradient(900px 550px at 85% 15%, rgba(31,41,55,.10), transparent 60%),
+    var(--bg);
+  color:var(--text);
+  line-height:1.6;
+  padding-top: calc(var(--topbar-h) + var(--header-h));
+}
+a{color:inherit}
+.container{width:min(var(--container), calc(100% - 40px));margin:0 auto;}
+
+/* Topbar */
+.topbar{position:fixed;top:0;left:0;width:100%;height:var(--topbar-h);z-index:10000;background:rgba(15,23,42,.92);color:#e5e7eb;border-bottom:1px solid rgba(255,255,255,.08);backdrop-filter:blur(8px);}
+.topbar-inner{height:100%;display:flex;align-items:center;justify-content:space-between;gap:14px;font-size:12px;font-weight:800;}
+.topbar .pill{display:inline-flex;align-items:center;gap:8px;padding:6px 10px;border-radius:999px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.10);}
+.topbar a{color:#e5e7eb;text-decoration:none;}
+
+/* Header */
+header{position:fixed;top:var(--topbar-h);left:0;width:100%;height:var(--header-h);z-index:9999;background:rgba(255,255,255,.75);backdrop-filter:blur(10px);border-bottom:1px solid rgba(231,229,228,.8);}
+.navbar{height:100%;display:flex;align-items:center;justify-content:space-between;gap:18px;}
+.brand{display:flex;align-items:center;gap:12px;text-decoration:none;}
+.brand img{width:40px;height:40px;object-fit:contain;}
+.brand h1{font-family:"Playfair Display",serif;font-size:20px;line-height:1.1;}
+.brand small{display:block;color:var(--muted);font-weight:700;font-size:12px;margin-top:-2px;}
+.nav-links{display:flex;gap:18px;align-items:center;}
+.nav-links a{text-decoration:none;color:var(--dark);font-weight:900;font-size:14px;padding:10px 10px;border-radius:12px;transition:background .2s ease, transform .15s ease;}
+.nav-links a:hover{background:rgba(212,175,55,.12);transform:translateY(-1px);}
+.nav-actions{display:flex;align-items:center;gap:10px;}
+
+/* Buttons */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:10px;height:40px;padding:0 14px;border-radius:999px;text-decoration:none;font-weight:900;font-size:13px;letter-spacing:.5px;border:1px solid transparent;cursor:pointer;transition:transform .15s ease, box-shadow .2s ease, background .2s ease, border-color .2s ease;white-space:nowrap;}
+.btn-outline{background:transparent;border-color:rgba(17,24,39,.25);color:var(--dark);}
+.btn-outline:hover{background:rgba(17,24,39,.06);transform:translateY(-1px);}
+.btn-primary{background:linear-gradient(90deg,var(--accent),#111827);color:#fff;box-shadow:0 12px 25px rgba(17,24,39,.16);}
+.btn-primary:hover{transform:translateY(-1px);box-shadow:0 18px 32px rgba(17,24,39,.20);}
+.btn-gold{background:linear-gradient(90deg,var(--gold),var(--gold2));color:#1a1a1a;box-shadow:0 12px 25px rgba(212,175,55,.20);}
+.btn-gold:hover{transform:translateY(-1px);box-shadow:0 18px 32px rgba(212,175,55,.26);}
+
+/* Username pill */
+.user-pill{display:inline-flex;align-items:center;gap:8px;height:40px;padding:0 14px;border-radius:999px;background:rgba(255,255,255,.92);border:1px solid rgba(231,229,228,.95);font-weight:900;font-size:13px;color:var(--dark);}
+
+/* Hero */
+.hero{padding:44px 0 24px;}
+.hero-card{background:rgba(255,255,255,.90);border:1px solid rgba(231,229,228,.9);border-radius:var(--radius);box-shadow:var(--shadow);padding:30px;position:relative;overflow:hidden;}
+.hero-card::before{content:"";position:absolute;inset:-120px -80px auto auto;width:280px;height:280px;background:radial-gradient(circle at 30% 30%, rgba(212,175,55,.30), transparent 60%);transform:rotate(25deg);}
+.hero h2{font-family:"Playfair Display",serif;font-size:clamp(30px,4vw,44px);line-height:1.12;margin-bottom:10px;}
+.hero p{color:var(--muted);max-width:62ch;margin-bottom:18px;font-size:15px;}
+.hero-actions{display:flex;gap:12px;flex-wrap:wrap;}
+
+/* Sections */
+.section{padding:26px 0 54px;}
+.section-head{display:flex;align-items:flex-end;justify-content:space-between;gap:18px;margin:10px 0 18px;flex-wrap:wrap;}
+.section-head h3{font-family:"Playfair Display",serif;font-size:28px;}
+.section-head p{color:var(--muted);font-size:14px;max-width:58ch;}
+
+/* Tools */
+.tools{display:flex;gap:10px;align-items:center;flex-wrap:wrap;}
+.input,.select{height:42px;border-radius:999px;border:1px solid rgba(231,229,228,.95);background:rgba(255,255,255,.92);padding:0 14px;font-weight:900;color:var(--dark);}
+.input{min-width:min(320px,78vw);}
+
+/* Grid */
+.grid{display:grid;grid-template-columns:repeat(12,1fr);gap:18px;}
+.product{grid-column:span 3;background:rgba(255,255,255,.95);border:1px solid rgba(231,229,228,.95);border-radius:var(--radius);overflow:hidden;box-shadow:0 10px 26px rgba(15,23,42,.06);transition:transform .2s ease, box-shadow .2s ease, border-color .2s ease;position:relative;}
+.product:hover{transform:translateY(-6px);box-shadow:0 18px 40px rgba(15,23,42,.10);border-color:rgba(212,175,55,.35);}
+.badge{position:absolute;top:12px;left:12px;padding:7px 10px;border-radius:999px;font-size:11px;font-weight:900;letter-spacing:.6px;background:rgba(15,23,42,.88);color:#fff;border:1px solid rgba(255,255,255,.16);}
+.product-media{display:flex;height:210px;background:#fff;align-items:center;justify-content:center;padding:14px;text-decoration:none;}
+.product-media img{width:100%;height:100%;object-fit:contain;transition:transform .35s ease;}
+.product:hover .product-media img{transform:scale(1.05);}
+.product-body{padding:14px 14px 16px;}
+.product-title{font-size:15px;font-weight:900;color:var(--dark);margin-bottom:6px;}
+.product-meta{display:flex;align-items:center;justify-content:space-between;gap:12px;}
+.price{font-size:16px;font-weight:900;color:#b97b00;}
+.small{font-size:12px;color:var(--muted);font-weight:900;display:flex;align-items:center;gap:8px;justify-content:flex-end;}
+.small .sold{display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border-radius:999px;background:rgba(212,175,55,.14);border:1px solid rgba(212,175,55,.25);color:#7a5200;font-weight:900;}
+.product-actions{display:flex;gap:10px;margin-top:12px;flex-wrap:wrap;}
+.product .btn{height:38px;padding:0 12px;font-size:12px;letter-spacing:.6px;flex:1;}
+.product .btn-outline{flex:1.2;}
+
+/* No results */
+.no-results{display:none;padding:18px;border-radius:var(--radius);border:1px dashed rgba(31,41,55,.25);background:rgba(255,255,255,.78);color:var(--muted);font-weight:900;text-align:center;}
+
+/* Toast */
+.toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%) translateY(20px);background:rgba(15,23,42,.92);color:#fff;border:1px solid rgba(255,255,255,.14);border-radius:999px;padding:10px 14px;box-shadow:0 18px 40px rgba(15,23,42,.25);opacity:0;pointer-events:none;transition:opacity .2s ease, transform .2s ease;display:flex;align-items:center;gap:10px;font-weight:900;z-index:30000;}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0);}
+.toast i{color:var(--gold2);}
+
+/* Footer */
+footer{background:#0f172a;color:#cbd5e1;padding:34px 0 18px;border-top:1px solid rgba(255,255,255,.08);}
+.footer-grid{display:grid;grid-template-columns:1.2fr 1fr 1fr 1fr;gap:18px;}
+.footer-title{font-family:"Playfair Display",serif;color:#fff;font-size:18px;margin-bottom:10px;}
+.footer p{color:#cbd5e1;font-size:14px;}
+.footer a{color:#cbd5e1;text-decoration:none;display:block;margin:8px 0;font-size:14px;}
+.footer a:hover{color:var(--gold2);}
+.footer-bottom{margin-top:18px;padding-top:14px;border-top:1px solid rgba(255,255,255,.10);display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:13px;color:#94a3b8;}
+
+/* Responsive */
+@media(max-width:1050px){ .product{grid-column:span 4;} }
+@media(max-width:860px){ .nav-links{display:none;} .footer-grid{grid-template-columns:1fr 1fr;} }
+@media(max-width:720px){ .product{grid-column:span 6;} .footer-grid{grid-template-columns:1fr;} }
+@media(max-width:420px){ .product{grid-column:span 12;} }
+</style>
+</head>
+
+<body>
+<div class="topbar" role="region" aria-label="Store announcement">
+  <div class="container topbar-inner">
+    <div class="pill"><i class="fa fa-truck-fast"></i> Dispatch in 24–48h • Handmade in Nepal</div>
+    <div style="display:flex;gap:15px;align-items:center;flex-wrap:wrap;">
+      <a class="pill" href="tel:+9779840151586"><i class="fa fa-phone"></i> +977-9840151586</a>
+      <a class="pill" href="mailto:RimpocheArunaHandicraft@gmail.com"><i class="fa fa-envelope"></i> Email</a>
+    </div>
+  </div>
+</div>
+
+<header style="margin-top:4px; ">
+  <div class="container">
+    <div class="navbar">
+      <a class="brand" href="index.php">
+        <img src="rimpoche_logo.png" alt="Handicraft Store">
+        <div>
+          <h1>Handicraft Store</h1>
+          <small>Authentic handmade crafts</small>
+        </div>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#bestsellers">Best Sellers</a>
+        <a href="#products">Products</a>
+        <?php if(isset($_SESSION['user_id'])): ?>
+          <a href="my_orders.php">My Orders</a>
+        <?php endif; ?>
+        <a href="#contact">Contact</a>
+      </nav>
+
+      <div class="nav-actions">
+        <a class="btn btn-outline" href="cart.php" style="position:relative;">
+          <i class="fa fa-shopping-cart"></i> Cart
+          <span id="cartBadge"
+            style="display:<?= $cartCount > 0 ? 'inline-block' : 'none' ?>;position:absolute;top:-6px;right:-6px;background:var(--gold);color:#000;font-size:11px;font-weight:900;padding:2px 6px;border-radius:999px;">
+            <?= (int)$cartCount ?>
+          </span>
+        </a>
+
+        <?php if(!empty($_SESSION['user_name'])): ?>
+          <span class="user-pill"><i class="fa fa-user"></i> <?= h($_SESSION['user_name']) ?></span>
+          <a class="btn btn-outline" href="logout.php"><i class="fa fa-right-from-bracket"></i> Logout</a>
+        <?php else: ?>
+          <a class="btn btn-outline" href="Userlogin.php?mode=login"><i class="fa fa-right-to-bracket"></i> Login</a>
+          <a class="btn btn-gold" href="Userlogin.php?mode=signup"><i class="fa fa-user-plus"></i> Sign Up</a>
+        <?php endif; ?>
+      </div>
+    </div>
+  </div>
+</header>
+
+<section class="hero">
+  <div class="container">
+    <div class="hero-card">
+      <h2>Handcrafted pieces<br>made with heritage.</h2>
+      <p><?= h($siteDesc) ?></p>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="#bestsellers"><i class="fa fa-fire"></i> Explore Best Sellers</a>
+        <a class="btn btn-outline" href="#products"><i class="fa fa-bag-shopping"></i> Shop All</a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- Best Sellers -->
+<section id="bestsellers" class="section" style="padding-top:0;">
+  <div class="container">
+    <div class="section-head">
+      <div>
+        <h3>Best Sellers</h3>
+        <p>Popular items people are buying the most.</p>
+      </div>
+      <a class="btn btn-outline" href="#products"><i class="fa fa-bag-shopping"></i> Shop All</a>
+    </div>
+
+    <div class="grid">
+      <?php foreach ($bestSellers as $row) render_product_card($row, $hasCategory, 'Best Seller'); ?>
+    </div>
+  </div>
+</section>
+
+<!-- All Products -->
+<section id="products" class="section" style="padding-top:0;">
+  <div class="container">
+    <div class="section-head">
+      <div>
+        <h3>All Products</h3>
+        <p>Search, filter by category, and sort — professional browsing experience.</p>
+      </div>
+
+      <div class="tools" aria-label="Product tools">
+        <input class="input" id="searchInput" type="search" placeholder="Search products…">
+        <?php if($hasCategory): ?>
+          <select class="select" id="catSelect" aria-label="Filter by category">
+            <option value="__all__">All Categories</option>
+            <?php foreach($categories as $c): ?>
+              <option value="<?= h($c) ?>"><?= h($c) ?></option>
+            <?php endforeach; ?>
+          </select>
+        <?php endif; ?>
+        <select class="select" id="sortSelect" aria-label="Sort products">
+          <option value="new">Sort: Newest</option>
+          <option value="price_asc">Price: Low → High</option>
+          <option value="price_desc">Price: High → Low</option>
+          <option value="name_asc">Name: A → Z</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="no-results" id="noResults">
+      <i class="fa fa-magnifying-glass"></i> No products matched your filters.
+    </div>
+
+    <form method="POST" id="bulkForm" style="margin:0;">
+      <input type="hidden" name="csrf" value="<?= h($csrf) ?>">
+      <input type="hidden" name="add_selected_to_cart" value="1">
+
+      <div class="grid" id="productsGrid">
+        <?php foreach ($products as $row) render_product_card($row, $hasCategory, 'Handmade'); ?>
+      </div>
+    </form>
+  </div>
+</section>
+
+<footer id="contact" class="footer">
+  <div class="container footer">
+    <div class="footer-grid">
+      <div>
+        <div class="footer-title">Handicraft Store</div>
+        <p>Authentic handmade crafts from Nepal—curated for collectors, gifts, and cultural lovers.</p>
+      </div>
+
+      <div>
+        <div class="footer-title">Contact</div>
+        <p><i class="fa fa-location-dot"></i> Lalitpur, Nepal</p>
+        <p><i class="fa fa-phone"></i> +977-9840151586</p>
+        <p><i class="fa fa-envelope"></i> RimpocheArunaHandicraft@gmail.com</p>
+      </div>
+
+      <div>
+        <div class="footer-title">Quick Links</div>
+        <a href="#bestsellers">Best Sellers</a>
+        <a href="#products">Products</a>
+      </div>
+
+      <div>
+        <div class="footer-title">Follow</div>
+        <a href="https://www.facebook.com/RimpocheArunaHandicraft/"><i class="fab fa-facebook"></i> Facebook</a>
+        <a href="https://www.instagram.com/rimpoche_aruna_handicraft/"><i class="fab fa-instagram"></i> Instagram</a>
+      </div>
+    </div>
+
+    <div class="footer-bottom">
+      <span>© 2026 Handicraft Store — All Rights Reserved</span>
+      <span>Designed for a premium shopping experience</span>
+    </div>
+  </div>
+</footer>
+
+<div class="toast" id="toast" role="status" aria-live="polite">
+  <i class="fa fa-check-circle"></i>
+  <span id="toastText">Added to cart</span>
+</div>
+
+<script>
+const CSRF_TOKEN = <?= json_encode($csrf) ?>;
+
+function setCartBadge(count){
+  const badge = document.getElementById('cartBadge');
+  if(!badge) return;
+  const n = parseInt(count || 0, 10);
+  badge.textContent = n;
+  badge.style.display = n > 0 ? 'inline-block' : 'none';
+}
+
+let toastTimer = null;
+function showToast(msg){
+  const t = document.getElementById('toast');
+  const txt = document.getElementById('toastText');
+  if(!t || !txt) return;
+  txt.textContent = msg || 'Done';
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(()=> t.classList.remove('show'), 1700);
+}
+
+async function safeJson(res){
+  const text = await res.text();
+  try { return JSON.parse(text); }
+  catch(e){
+    console.error("Invalid JSON from server:", text);
+    return { ok:false, error:"Server returned invalid response." };
+  }
+}
+
+async function addOneProduct(pid){
+  const body = new URLSearchParams();
+  body.set('action', 'add_one');
+  body.set('csrf', CSRF_TOKEN);
+  body.set('pid', pid);
+  body.set('qty', 1);
+
+  const res = await fetch('cart_ajax.php', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+    body: body.toString()
+  });
+
+  const data = await safeJson(res);
+
+  if (!data.ok) {
+    if (data.error === 'LOGIN_REQUIRED' && data.redirect) {
+      window.location.href = data.redirect;
+      return null;
+    }
+    alert(data.error || 'Failed to add');
+    return null;
+  }
+
+  setCartBadge(data.cartCount);
+  return data;
+}
+
+async function buyNow(pid, btn){
+  if(btn) btn.disabled = true;
+
+  const body = new URLSearchParams();
+  body.set('csrf', CSRF_TOKEN);
+  body.set('pid', pid);
+  body.set('qty', 1);
+
+  const res = await fetch('buy_now.php', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+    body: body.toString()
+  });
+
+  const data = await safeJson(res);
+
+  if(btn) btn.disabled = false;
+
+  if(!data.ok){
+    if (data.error === 'LOGIN_REQUIRED' && data.redirect) {
+      window.location.href = data.redirect;
+      return;
+    }
+    alert(data.error || 'Buy Now failed');
+    return;
+  }
+
+  setCartBadge(data.cartCount);
+  window.location.href = data.redirect || 'checkout.php';
+}
+
+document.addEventListener('click', async (e) => {
+  const btn = e.target.closest('button[data-action]');
+  if(!btn) return;
+
+  const action = btn.getAttribute('data-action');
+  const pid = parseInt(btn.getAttribute('data-pid'), 10);
+  if(!pid) return;
+
+  if(action === 'add'){
+    btn.disabled = true;
+    const old = btn.innerHTML;
+    btn.innerHTML = '<i class="fa fa-circle-notch fa-spin"></i> Adding…';
+    const r = await addOneProduct(pid);
+    btn.disabled = false;
+    btn.innerHTML = old;
+    if(r) showToast('Added to cart');
+  }
+
+  if(action === 'buy'){
+    await buyNow(pid, btn);
+  }
+});
+
+/* Search + Category + Sort */
+const searchInput = document.getElementById('searchInput');
+const catSelect = document.getElementById('catSelect');
+const sortSelect = document.getElementById('sortSelect');
+const grid = document.getElementById('productsGrid');
+const noResults = document.getElementById('noResults');
+
+function getItems(){ return Array.from(grid?.querySelectorAll('.product') || []); }
+
+function applyFilter(){
+  const q = (searchInput?.value || '').trim().toLowerCase();
+  const cat = catSelect ? (catSelect.value || '__all__') : '__all__';
+
+  let visible = 0;
+  for(const el of getItems()){
+    const name = (el.getAttribute('data-name') || '').toLowerCase();
+    const c = (el.getAttribute('data-category') || '');
+
+    const matchName = !q || name.includes(q);
+    const matchCat = (cat === '__all__') || (c === cat);
+
+    const show = matchName && matchCat;
+    el.style.display = show ? '' : 'none';
+    if(show) visible++;
+  }
+
+  if(noResults) noResults.style.display = (visible === 0) ? 'block' : 'none';
+}
+
+function applySort(){
+  const mode = sortSelect?.value || 'new';
+  const items = getItems();
+
+  const visibleItems = items.filter(el => el.style.display !== 'none');
+  const hiddenItems = items.filter(el => el.style.display === 'none');
+
+  const toNum = (v) => parseFloat(v || '0') || 0;
+
+  visibleItems.sort((a,b)=>{
+    const an = (a.getAttribute('data-name') || '').toLowerCase();
+    const bn = (b.getAttribute('data-name') || '').toLowerCase();
+    const ap = toNum(a.getAttribute('data-price'));
+    const bp = toNum(b.getAttribute('data-price'));
+    const aid = toNum(a.getAttribute('data-id'));
+    const bid = toNum(b.getAttribute('data-id'));
+
+    if(mode === 'price_asc') return ap - bp;
+    if(mode === 'price_desc') return bp - ap;
+    if(mode === 'name_asc') return an.localeCompare(bn);
+    return bid - aid;
+  });
+
+  for(const el of [...visibleItems, ...hiddenItems]) grid.appendChild(el);
+}
+
+searchInput?.addEventListener('input', () => { applyFilter(); applySort(); });
+catSelect?.addEventListener('change', () => { applyFilter(); applySort(); });
+sortSelect?.addEventListener('change', () => { applySort(); });
+
+applyFilter();
+applySort();
+</script>
+
+</body>
+</html>
+
